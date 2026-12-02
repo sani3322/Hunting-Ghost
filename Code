@@ -1,0 +1,342 @@
+// Hunting Ghosts (Chain & Jar) - C++ / OpenGL / GLUT
+// Controls: Left click = chain shoot korbe (mouse-er dike), R = restart, ESC = exit
+//
+// Compile:
+//   Linux  : g++ hunting_ghosts.cpp -o ghosts -lglut -lGLU -lGL
+//   macOS  : g++ hunting_ghosts.cpp -o ghosts -framework GLUT -framework OpenGL
+//   Windows: g++ hunting_ghosts.cpp -o ghosts -lfreeglut -lopengl32 -lglu32
+
+#ifdef __APPLE__
+#include <GLUT/glut.h>
+#else
+#include <GL/glut.h>
+#endif
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+const int W = 800, H = 600;
+const float PI = 3.14159265f;
+const float GAME_TIME = 60.0f;
+
+struct Ghost {
+    float x, y, vx, vy, r, phase;
+    bool caught;
+};
+
+enum ChainState { IDLE, SHOOT, REEL };
+
+std::vector<Ghost> ghosts;
+ChainState state = IDLE;
+float originX = W / 2.0f, originY = 130.0f;   // jar-er mukh
+float tipX = originX, tipY = originY;
+float dirX = 0, dirY = 1;
+int hooked = -1;
+int score = 0;
+float timeLeft = GAME_TIME;
+bool gameOver = false;
+float mouseX = W / 2.0f, mouseY = 400;
+float globalTime = 0;
+
+float frand(float a, float b) { return a + (b - a) * (rand() / (float)RAND_MAX); }
+
+void spawnGhost(Ghost &g) {
+    g.r = frand(18, 28);
+    g.x = frand(60, W - 60);
+    g.y = frand(250, H - 60);
+    float ang = frand(0, 2 * PI), sp = frand(40, 110);
+    g.vx = cosf(ang) * sp;
+    g.vy = sinf(ang) * sp;
+    g.phase = frand(0, 6.28f);
+    g.caught = false;
+}
+
+void resetGame() {
+    ghosts.assign(6, Ghost());
+    for (auto &g : ghosts) spawnGhost(g);
+    state = IDLE;
+    tipX = originX; tipY = originY;
+    hooked = -1;
+    score = 0;
+    timeLeft = GAME_TIME;
+    gameOver = false;
+}
+
+// ---------- drawing helpers ----------
+void circle(float cx, float cy, float r, int seg = 32) {
+    glBegin(GL_TRIANGLE_FAN);
+    glVertex2f(cx, cy);
+    for (int i = 0; i <= seg; i++) {
+        float a = 2 * PI * i / seg;
+        glVertex2f(cx + cosf(a) * r, cy + sinf(a) * r);
+    }
+    glEnd();
+}
+
+void text(float x, float y, const char *s, void *font = GLUT_BITMAP_HELVETICA_18) {
+    glRasterPos2f(x, y);
+    for (; *s; ++s) glutBitmapCharacter(font, *s);
+}
+
+void drawGhost(const Ghost &g) {
+    float bob = sinf(globalTime * 3 + g.phase) * 4;
+    float x = g.x, y = g.y + bob, r = g.r;
+
+    // glow
+    glColor4f(0.7f, 0.9f, 1.0f, 0.18f);
+    circle(x, y, r * 1.6f);
+
+    // body
+    glColor4f(0.95f, 0.97f, 1.0f, 0.92f);
+    circle(x, y + r * 0.2f, r);
+    glBegin(GL_QUADS);
+    glVertex2f(x - r, y + r * 0.2f);
+    glVertex2f(x + r, y + r * 0.2f);
+    glVertex2f(x + r, y - r);
+    glVertex2f(x - r, y - r);
+    glEnd();
+    // wavy bottom
+    for (int i = 0; i < 3; i++)
+        circle(x - r + r / 3.0f + i * (2 * r / 3.0f), y - r, r / 3.0f, 12);
+
+    // eyes + mouth
+    glColor3f(0.1f, 0.1f, 0.15f);
+    circle(x - r * 0.35f, y + r * 0.3f, r * 0.14f, 12);
+    circle(x + r * 0.35f, y + r * 0.3f, r * 0.14f, 12);
+    circle(x, y - r * 0.1f, r * 0.12f, 12);
+}
+
+void drawJar() {
+    float jx = originX, jw = 70, jh = 100, jy = 20;
+
+    // fill level (score onujayi)
+    float fill = fminf(score / 20.0f, 1.0f) * (jh - 10);
+    glColor4f(0.6f, 0.9f, 1.0f, 0.55f);
+    glBegin(GL_QUADS);
+    glVertex2f(jx - jw / 2 + 4, jy + 4);
+    glVertex2f(jx + jw / 2 - 4, jy + 4);
+    glVertex2f(jx + jw / 2 - 4, jy + 4 + fill);
+    glVertex2f(jx - jw / 2 + 4, jy + 4 + fill);
+    glEnd();
+
+    // glass
+    glColor4f(0.8f, 0.95f, 1.0f, 0.18f);
+    glBegin(GL_QUADS);
+    glVertex2f(jx - jw / 2, jy);
+    glVertex2f(jx + jw / 2, jy);
+    glVertex2f(jx + jw / 2, jy + jh);
+    glVertex2f(jx - jw / 2, jy + jh);
+    glEnd();
+
+    glLineWidth(3);
+    glColor4f(0.85f, 0.95f, 1.0f, 0.9f);
+    glBegin(GL_LINE_STRIP);
+    glVertex2f(jx - jw / 2 + 8, jy + jh + 8);
+    glVertex2f(jx - jw / 2, jy + jh);
+    glVertex2f(jx - jw / 2, jy);
+    glVertex2f(jx + jw / 2, jy);
+    glVertex2f(jx + jw / 2, jy + jh);
+    glVertex2f(jx + jw / 2 - 8, jy + jh + 8);
+    glEnd();
+    // rim
+    glBegin(GL_LINES);
+    glVertex2f(jx - jw / 2 + 8, jy + jh + 8);
+    glVertex2f(jx + jw / 2 - 8, jy + jh + 8);
+    glEnd();
+}
+
+void drawChain() {
+    // aim guide (dotted)
+    if (state == IDLE && !gameOver) {
+        float dx = mouseX - originX, dy = mouseY - originY;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len > 1) {
+            dx /= len; dy /= len;
+            glColor4f(1, 1, 1, 0.35f);
+            glPointSize(3);
+            glBegin(GL_POINTS);
+            for (float d = 20; d < 200; d += 18) glVertex2f(originX + dx * d, originY + dy * d);
+            glEnd();
+        }
+    }
+    if (state == IDLE) return;
+
+    // chain line + links
+    float dx = tipX - originX, dy = tipY - originY;
+    float len = sqrtf(dx * dx + dy * dy);
+    glLineWidth(2);
+    glColor3f(0.65f, 0.65f, 0.7f);
+    glBegin(GL_LINES);
+    glVertex2f(originX, originY);
+    glVertex2f(tipX, tipY);
+    glEnd();
+    glColor3f(0.85f, 0.85f, 0.9f);
+    for (float d = 0; d < len; d += 12)
+        circle(originX + dx / len * d, originY + dy / len * d, 3.5f, 10);
+
+    // hook
+    glColor3f(1.0f, 0.8f, 0.2f);
+    circle(tipX, tipY, 7, 16);
+}
+
+void display() {
+    glClearColor(0.05f, 0.04f, 0.12f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // background stars
+    glColor4f(1, 1, 1, 0.5f);
+    glPointSize(2);
+    glBegin(GL_POINTS);
+    srand(7);
+    for (int i = 0; i < 60; i++) glVertex2f(rand() % W, rand() % H);
+    glEnd();
+    srand((unsigned)glutGet(GLUT_ELAPSED_TIME));
+
+    for (int i = 0; i < (int)ghosts.size(); i++) drawGhost(ghosts[i]);
+    drawChain();
+    drawJar();
+
+    // HUD
+    char buf[64];
+    glColor3f(1, 1, 1);
+    snprintf(buf, sizeof buf, "Ghosts: %d", score);
+    text(15, H - 30, buf);
+    snprintf(buf, sizeof buf, "Time: %d", (int)ceilf(fmaxf(timeLeft, 0)));
+    text(W - 110, H - 30, buf);
+
+    if (gameOver) {
+        glColor4f(0, 0, 0, 0.65f);
+        glBegin(GL_QUADS);
+        glVertex2f(0, 0); glVertex2f(W, 0); glVertex2f(W, H); glVertex2f(0, H);
+        glEnd();
+        glColor3f(1, 1, 1);
+        text(W / 2 - 60, H / 2 + 30, "TIME'S UP!", GLUT_BITMAP_TIMES_ROMAN_24);
+        snprintf(buf, sizeof buf, "You caught %d ghosts", score);
+        text(W / 2 - 85, H / 2 - 5, buf);
+        text(W / 2 - 100, H / 2 - 40, "Press R to play again");
+    }
+    glutSwapBuffers();
+}
+
+// ---------- game logic ----------
+void update(int) {
+    const float dt = 0.016f;
+    globalTime += dt;
+
+    if (!gameOver) {
+        timeLeft -= dt;
+        if (timeLeft <= 0) { timeLeft = 0; gameOver = true; }
+
+        // ghost movement
+        for (int i = 0; i < (int)ghosts.size(); i++) {
+            Ghost &g = ghosts[i];
+            if (g.caught) continue;
+            if (rand() % 120 == 0) {          // mejaj bodlay
+                float ang = frand(0, 2 * PI), sp = frand(40, 120);
+                g.vx = cosf(ang) * sp;
+                g.vy = sinf(ang) * sp;
+            }
+            g.x += g.vx * dt;
+            g.y += g.vy * dt;
+            if (g.x < g.r)      { g.x = g.r;      g.vx = fabsf(g.vx); }
+            if (g.x > W - g.r)  { g.x = W - g.r;  g.vx = -fabsf(g.vx); }
+            if (g.y < 200)      { g.y = 200;      g.vy = fabsf(g.vy); }
+            if (g.y > H - g.r)  { g.y = H - g.r;  g.vy = -fabsf(g.vy); }
+        }
+
+        // chain
+        if (state == SHOOT) {
+            const float speed = 650;
+            tipX += dirX * speed * dt;
+            tipY += dirY * speed * dt;
+
+            for (int i = 0; i < (int)ghosts.size(); i++) {
+                Ghost &g = ghosts[i];
+                float dx = g.x - tipX, dy = g.y - tipY;
+                if (!g.caught && sqrtf(dx * dx + dy * dy) < g.r + 7) {
+                    g.caught = true;
+                    hooked = i;
+                    state = REEL;
+                    break;
+                }
+            }
+            float dx = tipX - originX, dy = tipY - originY;
+            bool out = tipX < 0 || tipX > W || tipY > H || tipY < 0;
+            if (out || sqrtf(dx * dx + dy * dy) > 600) state = REEL;
+        } else if (state == REEL) {
+            float speed = (hooked >= 0) ? 380.0f : 800.0f;
+            float dx = originX - tipX, dy = originY - tipY;
+            float d = sqrtf(dx * dx + dy * dy);
+            if (d <= speed * dt) {
+                tipX = originX; tipY = originY;
+                if (hooked >= 0) {
+                    score++;
+                    spawnGhost(ghosts[hooked]);
+                    hooked = -1;
+                }
+                state = IDLE;
+            } else {
+                tipX += dx / d * speed * dt;
+                tipY += dy / d * speed * dt;
+            }
+            if (hooked >= 0) { ghosts[hooked].x = tipX; ghosts[hooked].y = tipY; }
+        }
+    }
+
+    glutPostRedisplay();
+    glutTimerFunc(16, update, 0);
+}
+
+void mouse(int button, int st, int x, int y) {
+    if (button == GLUT_LEFT_BUTTON && st == GLUT_DOWN && state == IDLE && !gameOver) {
+        float mx = (float)x, my = (float)(H - y);
+        float dx = mx - originX, dy = my - originY;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 1) return;
+        dirX = dx / len;
+        dirY = dy / len;
+        tipX = originX; tipY = originY;
+        state = SHOOT;
+    }
+}
+
+void motion(int x, int y) { mouseX = (float)x; mouseY = (float)(H - y); }
+
+void keyboard(unsigned char key, int, int) {
+    if (key == 27) exit(0);
+    if (key == 'r' || key == 'R') resetGame();
+}
+
+void reshape(int, int) {
+    glViewport(0, 0, glutGet(GLUT_WINDOW_WIDTH), glutGet(GLUT_WINDOW_HEIGHT));
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluOrtho2D(0, W, 0, H);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+}
+
+int main(int argc, char **argv) {
+    srand((unsigned)glutGet(GLUT_ELAPSED_TIME) + 12345);
+    glutInit(&argc, argv);
+    glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB);
+    glutInitWindowSize(W, H);
+    glutCreateWindow("Hunting Ghosts - Chain & Jar");
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_POINT_SMOOTH);
+    glEnable(GL_LINE_SMOOTH);
+
+    resetGame();
+    glutDisplayFunc(display);
+    glutReshapeFunc(reshape);
+    glutMouseFunc(mouse);
+    glutPassiveMotionFunc(motion);
+    glutMotionFunc(motion);
+    glutKeyboardFunc(keyboard);
+    glutTimerFunc(16, update, 0);
+    glutMainLoop();
+    return 0;
+}
